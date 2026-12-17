@@ -1,0 +1,12 @@
+settings.py
+.env
+cookie.txt
+error_report.log
+__pycache__/
+*.py[cod]
+.venv/
+.venv-build/
+.pytest_cache/
+build/
+dist/
+*.spec
