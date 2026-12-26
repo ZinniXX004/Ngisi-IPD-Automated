@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import queue
 import threading
+import time
+import tkinter as tk
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -24,6 +27,7 @@ from ipd_submitter.errors import (
     sanitize_error_text,
 )
 from ipd_submitter.gui import (
+    IPDAutoSubmitApp,
     QueueLogger,
     describe_cookie_status,
     exception_to_ui_report,
@@ -40,7 +44,17 @@ from ipd_submitter.parser import (
     parse_period,
     resolve_lecturer_name,
 )
-from ipd_submitter.runner import IPDRunner, RunCancelled, SessionError
+from ipd_submitter.runner import (
+    ITEM_FILLED,
+    ITEM_OPEN,
+    ITEM_SENDING,
+    ITEM_SENT,
+    IPDRunner,
+    ItemChoice,
+    ItemEvent,
+    RunCancelled,
+    SessionError,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -293,7 +307,7 @@ def _make_handler(state: _MockSiakadState) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-class TestEndToEndMockServer(unittest.TestCase):
+class _MockServerTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.state = _MockSiakadState()
         self.server = HTTPServer(("127.0.0.1", 0), _make_handler(self.state))
@@ -308,6 +322,8 @@ class TestEndToEndMockServer(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
+
+class TestEndToEndMockServer(_MockServerTestCase):
     def test_dry_run_submits_nothing(self) -> None:
         cfg = AppConfig(
             cookie="PHPSESSID=valid123; TS01=abc",
@@ -382,6 +398,174 @@ class TestEndToEndMockServer(unittest.TestCase):
         cancel.set()
         with self.assertRaises(RunCancelled):
             IPDRunner(cfg, logger=self.logger, cancel_event=cancel).run()
+
+
+class TestPerItemChoices(_MockServerTestCase):
+    """The mock lists MK_OPEN (open), MK_DONE (filled), and one open lecturer under each course."""
+
+    LECTURER_OPEN = "dosen|MK_OPEN|ipd_kuesionerdosen.php?mk=MK_OPEN&nip=NIP_MK_OPEN"
+    LECTURER_DONE = "dosen|MK_DONE|ipd_kuesionerdosen.php?mk=MK_DONE&nip=NIP_MK_DONE"
+
+    def _run(
+        self,
+        choices: dict[str, ItemChoice] | None,
+        *,
+        fill_new: bool = False,
+        dry_run: bool = False,
+    ) -> tuple[list[ItemEvent], IPDRunner]:
+        cfg = AppConfig(
+            cookie="PHPSESSID=valid123; TS01=abc",
+            rating=4,
+            comment="bawaan",
+            base_url=self.base_url,
+            delay=0.0,
+            dry_run=dry_run,
+        )
+        events: list[ItemEvent] = []
+        runner = IPDRunner(cfg, logger=self.logger, choices=choices, fill_new=fill_new, on_event=events.append)
+        self.summary = runner.run()
+        return events, runner
+
+    def test_scan_reports_every_item_with_stable_keys(self) -> None:
+        events, _runner = self._run(None, dry_run=True)
+        statuses = {event.key: event.status for event in events}
+        self.assertEqual(statuses["mk|MK_OPEN"], ITEM_OPEN)
+        self.assertEqual(statuses["mk|MK_DONE"], ITEM_FILLED)
+        self.assertEqual(statuses[self.LECTURER_OPEN], ITEM_OPEN)
+        self.assertEqual(statuses[self.LECTURER_DONE], ITEM_OPEN)
+        self.assertEqual(statuses["dosen|MK_DONE|nama:Prof. Sudah"], ITEM_FILLED)
+
+    def test_each_item_gets_its_own_score_and_comment(self) -> None:
+        events, _runner = self._run(
+            {
+                "mk|MK_OPEN": ItemChoice(2, "terlalu cepat"),
+                self.LECTURER_OPEN: ItemChoice(3),
+                self.LECTURER_DONE: ItemChoice(1, "sering kosong"),
+            }
+        )
+        course = self.state.submitted_mk["MK_OPEN"]
+        self.assertEqual((course["MK1"], course["MK10"], course["txtKomentar"]), ("2", "2", "terlalu cepat"))
+        lecturer = self.state.submitted_do["NIP_MK_OPEN"]
+        self.assertEqual((lecturer["DO1"], lecturer["txtKomentar"]), ("3", ""))
+        lecturer = self.state.submitted_do["NIP_MK_DONE"]
+        self.assertEqual((lecturer["DO10"], lecturer["txtKomentar"]), ("1", "sering kosong"))
+        course_states = [event.status for event in events if event.key == "mk|MK_OPEN"]
+        self.assertEqual(course_states, [ITEM_SENDING, ITEM_SENT])
+
+    def test_unchecked_items_are_never_sent(self) -> None:
+        self._run(
+            {
+                "mk|MK_OPEN": ItemChoice(4, send=False),
+                self.LECTURER_OPEN: ItemChoice(4, send=False),
+                self.LECTURER_DONE: ItemChoice(4),
+            },
+            fill_new=True,
+        )
+        self.assertEqual(self.state.submitted_mk, {})
+        self.assertEqual(set(self.state.submitted_do), {"NIP_MK_DONE"})
+
+    def test_new_lecturer_waits_for_review_unless_fill_new(self) -> None:
+        events, _runner = self._run({"mk|MK_OPEN": ItemChoice(3)})
+        self.assertEqual(self.state.submitted_do, {})
+        self.assertEqual(self.summary.lecturers_new, 1)
+        self.assertEqual([e.status for e in events if e.key == self.LECTURER_OPEN], [ITEM_OPEN])
+
+        self.state.submitted_mk.clear()
+        self._run({"mk|MK_OPEN": ItemChoice(3)}, fill_new=True)
+        self.assertEqual(self.state.submitted_do["NIP_MK_OPEN"]["DO1"], "4")
+        self.assertEqual(self.state.submitted_do["NIP_MK_OPEN"]["txtKomentar"], "bawaan")
+
+    def test_choice_rejects_invalid_rating(self) -> None:
+        for rating in (0, 5):
+            with self.assertRaises(ValueError):
+                ItemChoice(rating)
+
+
+class TestGuiFlow(_MockServerTestCase):
+    """Drive the real window against the mock server; skipped on machines without a display."""
+
+    COOKIE = "PHPSESSID=valid123; TS01718722=abc"
+
+    def setUp(self) -> None:
+        super().setUp()
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            super().tearDown()
+            self.skipTest(f"Tidak ada display untuk Tkinter: {exc}")
+        self.app = IPDAutoSubmitApp(self.root)
+        build = self.app._build_config
+        self.app._build_config = lambda **kw: dataclasses.replace(  # type: ignore[method-assign]
+            build(**kw), base_url=self.base_url, delay=0.0
+        )
+        self.confirmed: list[int] = []
+        self.app._confirm_submit = self._confirm  # type: ignore[method-assign]
+        self.answer = True
+        self.app.cookie_var.set(self.COOKIE)
+
+    def tearDown(self) -> None:
+        self.root.destroy()
+        super().tearDown()
+
+    def _confirm(self, rows: list[object], _config: AppConfig) -> bool:
+        self.confirmed.append(len(rows))
+        return self.answer
+
+    def _wait(self) -> None:
+        deadline = time.monotonic() + 10
+        while self.app._running and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.assertFalse(self.app._running, "Proses tidak selesai dalam 10 detik")
+        self.root.update()
+
+    def test_scan_rate_and_send(self) -> None:
+        self.app._start_scan()
+        self._wait()
+        self.assertEqual(len(self.app.rows), 5)
+        self.assertEqual(self.state.submitted_mk, {})
+
+        course = self.app.rows["mk|MK_OPEN"]
+        course.picker.focus_force()
+        course.picker._choose(2)
+        course.comment_var.set("terlalu cepat")
+        self.app.rows[TestPerItemChoices.LECTURER_OPEN].send_var.set(False)
+        self.app._refresh_list_state()
+        self.assertIn("2 IPD", str(self.app.submit_btn.cget("text")))
+
+        self.app._start_submit()
+        self._wait()
+        self.assertEqual(self.confirmed, [2])
+        self.assertEqual(self.state.submitted_mk["MK_OPEN"]["MK1"], "2")
+        self.assertEqual(self.state.submitted_mk["MK_OPEN"]["txtKomentar"], "terlalu cepat")
+        self.assertEqual(set(self.state.submitted_do), {"NIP_MK_DONE"})
+        self.assertEqual(course.status, ITEM_SENT)
+
+    def test_declined_confirmation_and_changed_cookie_send_nothing(self) -> None:
+        self.app._start_scan()
+        self._wait()
+        self.answer = False
+        self.app._start_submit()
+        self.assertFalse(self.app._running)
+
+        self.answer = True
+        self.app.cookie_var.set("PHPSESSID=valid123; TS01718722=lain")
+        self.app._start_submit()
+        self.assertFalse(self.app._running)
+        self.assertEqual(self.confirmed, [3])
+        assert self.app.last_error is not None
+        self.assertEqual(self.app.last_error.code, "ERR_COOKIE_CHANGED")
+        self.assertEqual(self.state.submitted_mk, {})
+
+    def test_recheck_keeps_unsent_answers(self) -> None:
+        self.app._start_scan()
+        self._wait()
+        self.app.rows["mk|MK_OPEN"].rating_var.set(1)
+        self.app.rows["mk|MK_OPEN"].comment_var.set("catatan")
+        self.app._start_scan()
+        self._wait()
+        row = self.app.rows["mk|MK_OPEN"]
+        self.assertEqual((row.rating_var.get(), row.comment_var.get()), (1, "catatan"))
 
 
 class TestGuiHelpersAndBundledResources(unittest.TestCase):

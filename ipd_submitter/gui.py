@@ -1,7 +1,8 @@
-"""Tkinter desktop GUI with animated 8-bit pixel hacker theme and crash-proof error handling."""
+"""Tkinter desktop GUI with an interactive questionnaire list, 8-bit theme, and crash-proof error handling."""
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import queue
 import sys
@@ -11,7 +12,7 @@ import traceback
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox, ttk
 from typing import Any
 
 from ipd_submitter import __version__
@@ -25,41 +26,58 @@ from ipd_submitter.config import (
 from ipd_submitter.errors import IPDError, RunCancelled, SessionError, WafBlockedError, sanitize_error_text
 from ipd_submitter.logger import Logger
 from ipd_submitter.pixel_bg import GradientAccentStrip, PixelHackerBanner
-from ipd_submitter.runner import IPDRunner, RunSummary
+from ipd_submitter.runner import (
+    ITEM_FAILED,
+    ITEM_FILLED,
+    ITEM_OPEN,
+    ITEM_SENDING,
+    ITEM_SENT,
+    IPDRunner,
+    ItemChoice,
+    ItemEvent,
+    RunSummary,
+)
+from ipd_submitter.widgets import (
+    ITEM_NEW,
+    RATING_COLORS,
+    THEME_AMBER,
+    THEME_BG,
+    THEME_BORDER,
+    THEME_CYAN,
+    THEME_FG,
+    THEME_GREEN,
+    THEME_INK,
+    THEME_LINE,
+    THEME_MUTED,
+    THEME_RED,
+    THEME_ROW,
+    THEME_SURFACE,
+    THEME_SURFACE_ALT,
+    ItemHeader,
+    ItemRow,
+    ScorePicker,
+    ScrollArea,
+    make_pixel_check_images,
+)
 
 
 SIAKAD_HOME_URL = "https://akademik.its.ac.id/home.php"
 REFERENCE_REPO_URL = "https://github.com/HyggeHalcyon/ITS-IPD-Auto-Submit"
 
-THEME_BG = "#0c1222"
-THEME_SURFACE = "#131c31"
-THEME_SURFACE_ALT = "#0f172a"
-THEME_BORDER = "#5a749f"
-THEME_FG = "#e2e8f0"
-THEME_MUTED = "#94a3b8"
-THEME_CYAN = "#38bdf8"
-THEME_GREEN = "#34d399"
-THEME_GREEN_HOVER = "#6ee7b7"
-THEME_GREEN_INK = "#042013"
-THEME_RED = "#f87171"
+SEMESTER_NAMES: dict[str, str] = {"1": "Gasal", "2": "Genap", "3": "Pendek"}
 
-RATING_LABELS: tuple[tuple[int, str], ...] = (
-    (1, "1 - Sangat Tidak Setuju"),
-    (2, "2 - Tidak Setuju"),
-    (3, "3 - Setuju"),
-    (4, "4 - Sangat Setuju"),
-)
+SCOPE_OPTIONS: tuple[tuple[str, str], ...] = (("all", "Semua"), ("mk", "Mata kuliah"), ("dosen", "Dosen"))
 
-SCOPE_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("all", "Semua (Mata Kuliah + Dosen)"),
-    ("mk", "Mata Kuliah saja"),
-    ("dosen", "Dosen saja"),
-)
+EMPTY_LIST_TEXT = """Daftar mata kuliah dan dosen akan muncul di sini.
+
+1.  Salin header Cookie dari browser. Caranya ada di tab Panduan Ambil Cookie.
+2.  Klik Tempel, lalu Cek Sesi & Daftar IPD. Langkah ini tidak mengirim apa pun.
+3.  Centang IPD, atur nilai dan komentarnya satu per satu, lalu klik Kirim."""
 
 GUIDE_TEXT = """Panduan mengambil header Cookie SIAKAD ITS
 
 1. Login ke SIAKAD ITS
-   Buka https://akademik.its.ac.id/home.php lewat tombol Buka SIAKAD ITS di atas,
+   Buka https://akademik.its.ac.id/home.php lewat tombol di atas,
    lalu masuk menggunakan akun MyITS SSO Anda sampai halaman utama tampil.
 
 2. Buka Developer Tools di browser
@@ -70,14 +88,17 @@ GUIDE_TEXT = """Panduan mengambil header Cookie SIAKAD ITS
    dan salin seluruh nilai baris Cookie. Pastikan PHPSESSID, BIGipServerpool_akademik.its.ac.id,
    serta semua cookie TS* ikut tersalin.
 
-4. Uji sesi dengan Dry-Run
-   Kembali ke tab Pengisian IPD, klik Tempel Clipboard, lalu klik
-   1. Cek Sesi & Daftar IPD (Dry-Run) untuk memastikan periode dan daftar mata kuliah terbaca.
-   Catatan: daftar dosen di SIAKAD baru muncul setelah IPD mata kuliah terkait disimpan.
+4. Baca daftar IPD
+   Kembali ke tab Pengisian IPD, klik Tempel, lalu klik 1. Cek Sesi & Daftar IPD.
+   Langkah ini hanya membaca status dan tidak mengirim apa pun.
 
-5. Mulai submit IPD
-   Pilih skor penilaian (1 sampai 4), cakupan, dan komentar opsional, lalu klik
-   2. Mulai Submit IPD dan konfirmasi pada dialog yang muncul.
+5. Beri nilai dan komentar
+   Klik kotak 1 sampai 4 di tiap baris, atau tekan angka 1 sampai 4 saat kotaknya aktif.
+   Untuk mengisi sekaligus, atur nilai di baris atas lalu klik Terapkan ke yang dicentang.
+
+6. Kirim
+   Klik 2. Kirim, periksa ringkasannya, lalu konfirmasi. Dosen dari mata kuliah yang baru dikirim
+   akan muncul dengan status Baru muncul: beri nilai, lalu klik Kirim sekali lagi.
 
 Keamanan dan privasi
 - Cookie hanya disimpan di memori sementara aplikasi selama berjalan dan tidak ditulis ke disk.
@@ -108,11 +129,7 @@ class UiErrorReport:
     technical_detail: str = ""
 
     def format_for_copy(self) -> str:
-        lines = [
-            f"Kode Error : {self.code}",
-            f"Judul      : {self.title}",
-            f"Penyebab   : {self.message}",
-        ]
+        lines = [f"Kode Error : {self.code}", f"Judul      : {self.title}", f"Penyebab   : {self.message}"]
         if self.suggestion:
             lines.append(f"Solusi     : {self.suggestion}")
         if self.technical_detail:
@@ -148,12 +165,7 @@ def write_crash_log(app_dir: Path, context: str, exc: BaseException) -> Path | N
         log_path = app_dir / "error_report.log"
         stamp = datetime.datetime.now().isoformat(timespec="seconds")
         tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        safe_entry = (
-            f"\n[{stamp}] {sanitize_error_text(context)}\n"
-            f"{sanitize_error_text(tb_text)}\n"
-            + "-" * 60
-            + "\n"
-        )
+        safe_entry = f"\n[{stamp}] {sanitize_error_text(context)}\n{sanitize_error_text(tb_text)}\n" + "-" * 60 + "\n"
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(safe_entry)
         return log_path
@@ -229,17 +241,27 @@ class QueueLogger(Logger):
 
 
 class IPDAutoSubmitApp:
-    """Tkinter desktop window with animated 8-bit hacker banner and crash-proof error handling."""
+    """Tkinter desktop window with a per-item questionnaire list and crash-proof error handling."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.app_dir = get_runtime_app_dir()
         self.ca_cert_path = resolve_bundled_ca_cert(self.app_dir)
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
 
         self.log_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker_thread: threading.Thread | None = None
         self.cancel_event = threading.Event()
         self.last_error: UiErrorReport | None = None
+
+        self.rows: dict[str, ItemRow] = {}
+        self._course_order: dict[str, int] = {}
+        self._kept_choices: dict[str, ItemChoice] = {}
+        self._scanned_cookie = ""
+        self._running = False
+        self._scanning = False
+        self._reflow_pending = False
+        self._poll_id = ""
 
         self.cookie_var = tk.StringVar(value="")
         self.mask_cookie_var = tk.BooleanVar(value=True)
@@ -247,11 +269,16 @@ class IPDAutoSubmitApp:
         self.scope_var = tk.StringVar(value="all")
         self.comment_var = tk.StringVar(value="")
         self.permanent_var = tk.BooleanVar(value=True)
+        self.fill_new_var = tk.BooleanVar(value=False)
         self.delay_var = tk.StringVar(value="0.5")
         self.debug_var = tk.BooleanVar(value=False)
+        self.select_all_var = tk.BooleanVar(value=False)
         self.anim_enabled_var = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="Siap. Tempel Cookie dari browser lalu jalankan Dry-Run.")
+        self.status_var = tk.StringVar(value="Siap. Tempel cookie dari browser, lalu klik Cek Sesi & Daftar IPD.")
         self.cookie_hint_var = tk.StringVar(value="Belum ada cookie dimasukkan.")
+        self.session_var = tk.StringVar(value="")
+        self.counts_var = tk.StringVar(value="")
+        self.list_hint_var = tk.StringVar(value="")
         self.error_banner_var = tk.StringVar(value="")
 
         self._configure_window()
@@ -260,156 +287,194 @@ class IPDAutoSubmitApp:
         self.cookie_var.trace_add("write", self._on_cookie_changed)
         self.root.bind("<Unmap>", self._on_window_unmap)
         self.root.bind("<Map>", self._on_window_map)
+        self.root.bind("<F5>", lambda _e: self._start_scan())
+        self.root.bind("<Control-Return>", lambda _e: self._start_submit())
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Destroy>", self._on_destroy)
+        self._refresh_list_state()
         self._poll_queue()
 
+    def _px(self, value: float) -> int:
+        """Convert a size designed for 100% display scale to real pixels."""
+        return round(value * self.scale)
+
     def _configure_window(self) -> None:
+        px = self._px
         self.root.title(f"ITS IPD Auto-Submitter v{__version__}")
-        self.root.geometry("880x780")
-        self.root.minsize(760, 680)
+        room_w, room_h = (self.root.winfo_screenwidth() - 40, self.root.winfo_screenheight() - 90)
+        self.root.geometry(f"{min(px(900), room_w)}x{min(px(780), room_h)}")
+        self.root.minsize(min(px(760), room_w), min(px(680), room_h))
         self.root.configure(background=THEME_BG)
 
         style = ttk.Style(self.root)
         if "clam" in style.theme_names():
             style.theme_use("clam")
 
-        style.configure(".", background=THEME_BG, foreground=THEME_FG, font=("Segoe UI", 9))
+        flat = {"bordercolor": THEME_LINE, "lightcolor": THEME_LINE, "darkcolor": THEME_LINE}
+        style.configure(".", background=THEME_BG, foreground=THEME_FG, font=("Segoe UI", 9), **flat)
         style.configure("TFrame", background=THEME_BG)
         style.configure("Card.TFrame", background=THEME_SURFACE)
         style.configure("TLabel", background=THEME_BG, foreground=THEME_FG)
         style.configure("Card.TLabel", background=THEME_SURFACE, foreground=THEME_FG)
+        style.configure(
+            "CardTitle.TLabel", background=THEME_SURFACE, foreground=THEME_CYAN, font=("Segoe UI", 10, "bold")
+        )
+        style.configure("CardMuted.TLabel", background=THEME_SURFACE, foreground=THEME_MUTED, font=("Segoe UI", 8))
         style.configure("Muted.TLabel", background=THEME_BG, foreground=THEME_MUTED, font=("Segoe UI", 8))
-        style.configure("HintOk.TLabel", background=THEME_SURFACE, foreground="#4ade80", font=("Segoe UI", 8))
-        style.configure("HintWarn.TLabel", background=THEME_SURFACE, foreground="#fbbf24", font=("Segoe UI", 8))
+        style.configure("HintOk.TLabel", background=THEME_SURFACE, foreground=THEME_GREEN, font=("Segoe UI", 8))
+        style.configure("HintWarn.TLabel", background=THEME_SURFACE, foreground=THEME_AMBER, font=("Segoe UI", 8))
+        style.configure("Warn.TLabel", background=THEME_BG, foreground=THEME_AMBER)
 
-        style.configure(
-            "Section.TLabelframe",
-            background=THEME_SURFACE,
-            bordercolor=THEME_BORDER,
-            relief="solid",
-            borderwidth=1,
-        )
-        style.configure(
-            "Section.TLabelframe.Label",
-            background=THEME_SURFACE,
-            foreground=THEME_CYAN,
-            font=("Segoe UI", 9, "bold"),
-        )
-
-        style.configure("TNotebook", background=THEME_BG, borderwidth=0, tabmargins=(2, 4, 2, 0))
+        style.configure("TNotebook", background=THEME_BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
         style.configure(
             "TNotebook.Tab",
-            background="#162038",
+            background=THEME_BG,
             foreground=THEME_MUTED,
-            padding=(14, 6),
+            padding=(px(14), px(6)),
             font=("Segoe UI", 9, "bold"),
-            borderwidth=0,
+            borderwidth=1,
             focuscolor=THEME_CYAN,
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", THEME_SURFACE), ("active", "#1d2a49")],
+            background=[("selected", THEME_SURFACE), ("active", THEME_ROW)],
             foreground=[("selected", THEME_CYAN), ("active", THEME_FG)],
+            lightcolor=[("selected", THEME_CYAN)],
+            padding=[("selected", (px(14), px(6)))],
+            expand=[("selected", (0, 0, 0, 0))],
         )
 
+        button_looks = (
+            ("TButton", "#1e293b", THEME_FG, THEME_BORDER, "#2c3b5a", "normal"),
+            ("Primary.TButton", THEME_GREEN, THEME_INK, THEME_GREEN, "#6ee7b7", "bold"),
+            ("Danger.TButton", "#991b1b", "#ffffff", THEME_RED, "#b91c1c", "bold"),
+        )
+        for name, back, fore, border, hover, weight in button_looks:
+            style.configure(
+                name,
+                background=back,
+                foreground=fore,
+                bordercolor=border,
+                lightcolor=back,
+                darkcolor=back,
+                focusthickness=px(1),
+                focuscolor=back,
+                font=("Segoe UI", 9, weight),
+                padding=(px(10), px(4)),
+            )
+            style.map(
+                name,
+                background=[("disabled", THEME_SURFACE_ALT), ("active", hover)],
+                foreground=[("disabled", THEME_BORDER)],
+                bordercolor=[("disabled", THEME_LINE), ("focus", "#f8fafc")],
+                lightcolor=[("disabled", THEME_SURFACE_ALT), ("focus", "#f8fafc"), ("active", hover)],
+                darkcolor=[("disabled", THEME_SURFACE_ALT), ("focus", "#f8fafc"), ("active", hover)],
+            )
         style.configure(
-            "TButton",
-            background="#1e293b",
-            foreground=THEME_FG,
-            bordercolor=THEME_BORDER,
-            focusthickness=2,
-            focuscolor=THEME_CYAN,
-            padding=(10, 5),
+            "Link.TButton",
+            background=THEME_BG,
+            foreground=THEME_MUTED,
+            bordercolor=THEME_BG,
+            lightcolor=THEME_BG,
+            darkcolor=THEME_BG,
+            font=("Segoe UI", 8),
+            padding=(px(6), px(1)),
         )
         style.map(
-            "TButton",
-            background=[("active", "#283652"), ("disabled", "#111827")],
-            foreground=[("disabled", "#94a3b8")],
-        )
-
-        style.configure(
-            "Primary.TButton",
-            background=THEME_GREEN,
-            foreground=THEME_GREEN_INK,
-            bordercolor=THEME_GREEN_HOVER,
-            focusthickness=2,
-            focuscolor="#f8fafc",
-            font=("Segoe UI", 9, "bold"),
-            padding=(12, 5),
-        )
-        style.map(
-            "Primary.TButton",
-            background=[("active", THEME_GREEN_HOVER), ("disabled", "#14352a")],
-            foreground=[("active", THEME_GREEN_INK), ("disabled", "#94a3b8")],
-        )
-
-        style.configure(
-            "Danger.TButton",
-            background="#991b1b",
-            foreground="#ffffff",
-            bordercolor="#f87171",
-            focusthickness=2,
-            focuscolor="#fecaca",
-            padding=(10, 5),
-        )
-        style.map(
-            "Danger.TButton",
-            background=[("active", "#b91c1c"), ("disabled", "#1f1722")],
-            foreground=[("disabled", "#94a3b8")],
-        )
-
-        style.configure(
-            "TEntry",
-            fieldbackground=THEME_SURFACE_ALT,
-            foreground="#f8fafc",
-            insertcolor=THEME_CYAN,
-            bordercolor=THEME_BORDER,
-        )
-        style.configure(
-            "TSpinbox",
-            fieldbackground=THEME_SURFACE_ALT,
-            foreground="#f8fafc",
-            arrowcolor=THEME_CYAN,
-            bordercolor=THEME_BORDER,
-        )
-        style.configure(
-            "Card.TRadiobutton",
-            background=THEME_SURFACE,
-            foreground=THEME_FG,
-            indicatorcolor=THEME_SURFACE_ALT,
-            focuscolor=THEME_CYAN,
-        )
-        style.map(
-            "Card.TRadiobutton",
+            "Link.TButton",
             background=[("active", THEME_SURFACE)],
-            indicatorcolor=[("selected", THEME_CYAN)],
+            foreground=[("active", THEME_CYAN)],
+            bordercolor=[("focus", THEME_CYAN)],
         )
+
+        for name in ("TEntry", "TSpinbox"):
+            style.configure(
+                name,
+                fieldbackground=THEME_SURFACE_ALT,
+                foreground="#f8fafc",
+                insertcolor=THEME_CYAN,
+                arrowcolor=THEME_CYAN,
+                background=THEME_SURFACE,
+                padding=(px(6), px(3)),
+                arrowsize=px(10),
+            )
+            style.map(
+                name,
+                bordercolor=[("focus", THEME_CYAN)],
+                lightcolor=[("focus", THEME_CYAN)],
+                darkcolor=[("focus", THEME_CYAN)],
+                fieldbackground=[("disabled", THEME_ROW)],
+                foreground=[("disabled", THEME_MUTED)],
+            )
+
+        # Image references must outlive the style, otherwise Tk draws empty indicators.
+        self._check_images = make_pixel_check_images(self.root, self.scale)
+        images = self._check_images
+        style.element_create(
+            "Pixel.indicator",
+            "image",
+            images["off"],
+            ("disabled", "selected", images["on_disabled"]),
+            ("disabled", images["off_disabled"]),
+            ("focus", "selected", images["on_focus"]),
+            ("focus", images["off_focus"]),
+            ("selected", images["on"]),
+        )
+        for name, back in (("Card.TCheckbutton", THEME_SURFACE), ("Row.TCheckbutton", THEME_ROW)):
+            style.layout(
+                name,
+                [
+                    (
+                        "Checkbutton.padding",
+                        {
+                            "sticky": "nswe",
+                            "children": [
+                                ("Pixel.indicator", {"side": "left", "sticky": ""}),
+                                ("Checkbutton.label", {"side": "left", "sticky": "nswe"}),
+                            ],
+                        },
+                    )
+                ],
+            )
+            style.configure(name, background=back, foreground=THEME_FG, padding=0)
+            style.map(name, background=[("active", back)], foreground=[("disabled", THEME_BORDER)])
+
+        style.layout("Seg.TRadiobutton", style.layout("Toolbutton"))
         style.configure(
-            "Card.TCheckbutton",
-            background=THEME_SURFACE,
-            foreground=THEME_FG,
-            indicatorcolor=THEME_SURFACE_ALT,
-            focuscolor=THEME_CYAN,
+            "Seg.TRadiobutton",
+            background=THEME_SURFACE_ALT,
+            foreground=THEME_MUTED,
+            padding=(px(10), px(3)),
+            relief="flat",
         )
         style.map(
-            "Card.TCheckbutton",
-            background=[("active", THEME_SURFACE)],
-            indicatorcolor=[("selected", THEME_GREEN)],
+            "Seg.TRadiobutton",
+            background=[("selected", THEME_CYAN), ("active", THEME_ROW)],
+            foreground=[("selected", THEME_INK), ("active", THEME_FG)],
+            bordercolor=[("focus", "#f8fafc"), ("selected", THEME_CYAN)],
+            lightcolor=[("focus", "#f8fafc"), ("selected", THEME_CYAN)],
+            darkcolor=[("focus", "#f8fafc"), ("selected", THEME_CYAN)],
         )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=THEME_LINE,
+            troughcolor=THEME_SURFACE_ALT,
+            arrowcolor=THEME_MUTED,
+            arrowsize=px(12),
+            gripcount=0,
+        )
+        style.map("Vertical.TScrollbar", background=[("disabled", THEME_SURFACE_ALT), ("active", THEME_BORDER)])
         style.configure(
             "Cyber.Horizontal.TProgressbar",
             troughcolor=THEME_SURFACE_ALT,
             background=THEME_CYAN,
-            bordercolor=THEME_BORDER,
-            lightcolor=THEME_GREEN,
+            lightcolor=THEME_CYAN,
             darkcolor=THEME_CYAN,
+            thickness=px(8),
         )
 
     def _install_error_boundary(self) -> None:
-        def _tk_exception_handler(
-            exc_type: type[BaseException],
-            exc_value: BaseException,
-            exc_tb: Any,
-        ) -> None:
+        def _tk_exception_handler(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
             if issubclass(exc_type, KeyboardInterrupt):
                 return
             write_crash_log(self.app_dir, "Tkinter UI callback exception", exc_value)
@@ -422,234 +487,261 @@ class IPDAutoSubmitApp:
         self.root.report_callback_exception = _tk_exception_handler  # type: ignore[method-assign]
 
     def _build_layout(self) -> None:
+        px = self._px
         self.banner = PixelHackerBanner(
             self.root,
             title="ITS IPD Auto-Submitter",
-            subtitle="Pengisian otomatis kuesioner IPD Mata Kuliah & Dosen SIAKAD ITS",
-            height=112,
+            subtitle="Isi kuesioner IPD mata kuliah dan dosen SIAKAD ITS",
+            height=px(84),
+            scale=self.scale,
             on_error=self._on_animation_error,
         )
         self.banner.pack(fill=tk.X)
-
-        self.top_accent = GradientAccentStrip(self.root, height=4)
+        self.top_accent = GradientAccentStrip(self.root, height=px(4))
         self.top_accent.pack(fill=tk.X)
 
-        outer = ttk.Frame(self.root, padding=(12, 10))
-        outer.pack(fill=tk.BOTH, expand=True)
-
-        toolbar = ttk.Frame(outer)
-        toolbar.pack(fill=tk.X, pady=(0, 8))
-
-        ttk.Button(
-            toolbar,
-            text="Buka SIAKAD ITS",
-            cursor="hand2",
-            command=lambda: self._safe_open_url(SIAKAD_HOME_URL),
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            toolbar,
-            text="Panduan Ambil Cookie",
-            cursor="hand2",
-            command=self._focus_guide_tab,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            toolbar,
-            text="Repo Referensi",
-            cursor="hand2",
-            command=lambda: self._safe_open_url(REFERENCE_REPO_URL),
-        ).pack(side=tk.LEFT)
-
+        footer = ttk.Frame(self.root, padding=(px(12), px(4)))
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        cert_status = "Sectigo CA siap" if self.ca_cert_path else "System CA"
+        ttk.Label(footer, text=f"Cookie hanya disimpan di RAM | TLS: {cert_status}", style="Muted.TLabel").pack(
+            side=tk.LEFT
+        )
         self.anim_btn = ttk.Button(
-            toolbar,
-            text="Animasi: ON",
-            cursor="hand2",
-            command=self._toggle_animation,
+            footer, text="Animasi: ON", style="Link.TButton", cursor="hand2", command=self._toggle_animation
         )
         self.anim_btn.pack(side=tk.RIGHT)
-
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill=tk.BOTH, expand=True)
-
-        self.main_tab = ttk.Frame(self.notebook, padding=(10, 10))
-        self.guide_tab = ttk.Frame(self.notebook, padding=(10, 10))
-        self.notebook.add(self.main_tab, text="  Pengisian IPD  ")
-        self.notebook.add(self.guide_tab, text="  Panduan Ambil Cookie  ")
-
-        self._build_main_tab(self.main_tab)
-        self._build_guide_tab(self.guide_tab)
-
-        self.bottom_accent = GradientAccentStrip(self.root, height=3)
-        self.bottom_accent.pack(fill=tk.X)
-
-        footer = ttk.Frame(self.root, padding=(12, 6))
-        footer.pack(fill=tk.X)
-        cert_status = "Sectigo CA siap" if self.ca_cert_path else "System CA"
-        ttk.Label(
+        ttk.Button(
             footer,
-            text=f"TLS: {cert_status} | v{__version__} | Referensi: HyggeHalcyon/ITS-IPD-Auto-Submit",
-            style="Muted.TLabel",
-        ).pack(side=tk.LEFT)
-        ttk.Label(
-            footer,
-            text="Cookie hanya disimpan di RAM dan tidak ditulis ke disk",
-            style="Muted.TLabel",
+            text="Repo referensi: HyggeHalcyon",
+            style="Link.TButton",
+            cursor="hand2",
+            command=lambda: self._safe_open_url(REFERENCE_REPO_URL),
         ).pack(side=tk.RIGHT)
 
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=px(12), pady=(px(10), 0))
+        self.main_tab = ttk.Frame(self.notebook, padding=px(8))
+        self.log_tab = ttk.Frame(self.notebook, padding=px(8))
+        self.guide_tab = ttk.Frame(self.notebook, padding=px(8))
+        self.notebook.add(self.main_tab, text="Pengisian IPD")
+        self.notebook.add(self.guide_tab, text="Panduan Ambil Cookie")
+        self.notebook.add(self.log_tab, text="Log Aktivitas")
+
+        self._build_main_tab(self.main_tab)
+        self._build_log_tab(self.log_tab)
+        self._build_guide_tab(self.guide_tab)
+
+    def _card(self, parent: tk.Misc) -> tuple[tk.Frame, ttk.Frame]:
+        """Return a bordered card and the padded frame inside it."""
+        px = self._px
+        border = tk.Frame(parent, background=THEME_SURFACE, highlightbackground=THEME_LINE, highlightthickness=px(1))
+        inner = ttk.Frame(border, style="Card.TFrame", padding=(px(10), px(8)))
+        inner.pack(fill=tk.BOTH, expand=True)
+        return border, inner
+
+    def _dark_text(self, parent: tk.Misc, **options: Any) -> tk.Text:
+        """Create a read-only text area with a scrollbar that matches the theme on every platform."""
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        text = tk.Text(
+            frame,
+            wrap=tk.WORD,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            insertbackground=THEME_CYAN,
+            state=tk.DISABLED,
+            **options,
+        )
+        bar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text.yview)
+        text.configure(yscrollcommand=bar.set)
+        bar.pack(side=tk.RIGHT, fill=tk.Y)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        frame.pack(fill=tk.BOTH, expand=True)
+        return text
+
     def _build_main_tab(self, parent: ttk.Frame) -> None:
-        cookie_frame = ttk.LabelFrame(
-            parent,
-            text=" 1. Header Cookie sesi SIAKAD ITS ",
-            style="Section.TLabelframe",
-            padding=(10, 8),
-        )
-        cookie_frame.pack(fill=tk.X, pady=(0, 8))
+        px = self._px
+        cookie_card, cookie_inner = self._card(parent)
+        cookie_card.pack(fill=tk.X, pady=(0, px(8)))
+        self._build_cookie_form(cookie_inner)
 
-        entry_row = ttk.Frame(cookie_frame, style="Card.TFrame")
+        # Bottom controls are packed before the list so they stay visible when the window is short.
+        action_bar = ttk.Frame(parent)
+        action_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(8), 0))
+        self.submit_btn = ttk.Button(
+            action_bar, text="2. Kirim IPD", style="Primary.TButton", cursor="hand2", command=self._start_submit
+        )
+        self.submit_btn.pack(side=tk.RIGHT)
+        self.stop_btn = ttk.Button(
+            action_bar, text="Hentikan", style="Danger.TButton", cursor="hand2", command=self._request_stop
+        )
+        status_label = ttk.Label(action_bar, textvariable=self.status_var, justify=tk.LEFT)
+        status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, px(10)))
+        status_label.bind("<Configure>", lambda e: status_label.configure(wraplength=e.width))
+
+        self.progress = ttk.Progressbar(parent, mode="determinate", style="Cyber.Horizontal.TProgressbar")
+        self.progress.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(8), 0))
+
+        self.list_card, list_inner = self._card(parent)
+        self.list_card.pack(fill=tk.BOTH, expand=True)
+        self._build_item_list(list_inner)
+        self._build_error_banner(parent)
+
+    def _build_cookie_form(self, parent: ttk.Frame) -> None:
+        px = self._px
+        self.cookie_form = ttk.Frame(parent, style="Card.TFrame")
+        self.cookie_form.pack(fill=tk.X)
+
+        head = ttk.Frame(self.cookie_form, style="Card.TFrame")
+        head.pack(fill=tk.X, pady=(0, px(6)))
+        ttk.Label(head, text="Cookie sesi SIAKAD ITS", style="CardTitle.TLabel").pack(side=tk.LEFT)
+        ttk.Button(head, text="Muat settings.py / .env", cursor="hand2", command=self._load_local_config_file).pack(
+            side=tk.RIGHT
+        )
+        ttk.Button(
+            head, text="Buka SIAKAD ITS", cursor="hand2", command=lambda: self._safe_open_url(SIAKAD_HOME_URL)
+        ).pack(side=tk.RIGHT, padx=(0, px(6)))
+
+        entry_row = ttk.Frame(self.cookie_form, style="Card.TFrame")
         entry_row.pack(fill=tk.X)
-
-        self.cookie_entry = ttk.Entry(entry_row, textvariable=self.cookie_var, show="*")
-        self.cookie_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-
-        ttk.Button(entry_row, text="Tempel Clipboard", cursor="hand2", command=self._paste_cookie).pack(
-            side=tk.LEFT, padx=(0, 4)
+        self.scan_btn = ttk.Button(
+            entry_row,
+            text="1. Cek Sesi & Daftar IPD",
+            style="Primary.TButton",
+            cursor="hand2",
+            command=self._start_scan,
         )
-        ttk.Button(entry_row, text="Bersihkan", cursor="hand2", command=self._clear_cookie).pack(side=tk.LEFT)
+        self.scan_btn.pack(side=tk.RIGHT, padx=(px(6), 0))
+        ttk.Button(entry_row, text="Hapus", cursor="hand2", command=self._clear_cookie).pack(
+            side=tk.RIGHT, padx=(px(6), 0)
+        )
+        ttk.Button(entry_row, text="Tempel", cursor="hand2", command=self._paste_cookie).pack(
+            side=tk.RIGHT, padx=(px(6), 0)
+        )
+        self.cookie_entry = ttk.Entry(entry_row, textvariable=self.cookie_var, show="*", font=("Segoe UI", 9))
+        self.cookie_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.cookie_entry.bind("<Return>", lambda _e: self._start_scan())
 
-        cookie_meta = ttk.Frame(cookie_frame, style="Card.TFrame")
-        cookie_meta.pack(fill=tk.X, pady=(6, 0))
-
+        meta = ttk.Frame(self.cookie_form, style="Card.TFrame")
+        meta.pack(fill=tk.X, pady=(px(6), 0))
         ttk.Checkbutton(
-            cookie_meta,
-            text="Sembunyikan teks cookie",
+            meta,
+            text=" Sembunyikan teks",
             variable=self.mask_cookie_var,
             command=self._toggle_cookie_mask,
             style="Card.TCheckbutton",
             cursor="hand2",
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.RIGHT, padx=(px(10), 0))
+        self.cookie_hint_label = ttk.Label(meta, textvariable=self.cookie_hint_var, style="HintWarn.TLabel")
+        self.cookie_hint_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.cookie_hint_label.bind("<Configure>", lambda e: self.cookie_hint_label.configure(wraplength=e.width))
 
-        ttk.Button(
-            cookie_meta,
-            text="Muat settings.py / .env",
-            cursor="hand2",
-            command=self._load_local_config_file,
-        ).pack(side=tk.RIGHT)
-
-        self.cookie_hint_label = ttk.Label(
-            cookie_frame,
-            textvariable=self.cookie_hint_var,
-            style="HintWarn.TLabel",
+        self.session_bar = ttk.Frame(parent, style="Card.TFrame")
+        ttk.Label(self.session_bar, textvariable=self.session_var, style="CardTitle.TLabel").pack(side=tk.LEFT)
+        self.rescan_btn = ttk.Button(
+            self.session_bar, text="Cek ulang (F5)", cursor="hand2", command=self._start_scan
         )
-        self.cookie_hint_label.pack(anchor=tk.W, pady=(4, 0))
-
-        cfg_frame = ttk.LabelFrame(
-            parent,
-            text=" 2. Pengaturan pengisian ",
-            style="Section.TLabelframe",
-            padding=(10, 8),
+        self.rescan_btn.pack(side=tk.RIGHT)
+        self.change_cookie_btn = ttk.Button(
+            self.session_bar, text="Ganti cookie", cursor="hand2", command=self._expand_cookie_form
         )
-        cfg_frame.pack(fill=tk.X, pady=(0, 8))
+        self.change_cookie_btn.pack(side=tk.RIGHT, padx=(0, px(6)))
 
-        rating_row = ttk.Frame(cfg_frame, style="Card.TFrame")
-        rating_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(rating_row, text="Skor IPD:", width=12, style="Card.TLabel").pack(side=tk.LEFT)
-        for val, label in RATING_LABELS:
-            ttk.Radiobutton(
-                rating_row,
-                text=label,
-                value=val,
-                variable=self.rating_var,
-                style="Card.TRadiobutton",
-                cursor="hand2",
-            ).pack(side=tk.LEFT, padx=(0, 10))
+    def _expand_cookie_form(self) -> None:
+        self.session_bar.pack_forget()
+        self.cookie_form.pack(fill=tk.X)
 
-        scope_row = ttk.Frame(cfg_frame, style="Card.TFrame")
-        scope_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(scope_row, text="Cakupan:", width=12, style="Card.TLabel").pack(side=tk.LEFT)
-        for val, label in SCOPE_OPTIONS:
+    def _collapse_cookie_form(self) -> None:
+        self.cookie_form.pack_forget()
+        self.session_bar.pack(fill=tk.X)
+
+    def _build_item_list(self, parent: ttk.Frame) -> None:
+        px = self._px
+        head = ttk.Frame(parent, style="Card.TFrame")
+        head.pack(fill=tk.X)
+        ttk.Label(head, text="Daftar IPD", style="CardTitle.TLabel").pack(side=tk.LEFT, padx=(0, px(12)))
+        for value, label in SCOPE_OPTIONS:
             ttk.Radiobutton(
-                scope_row,
+                head,
                 text=label,
-                value=val,
+                value=value,
                 variable=self.scope_var,
-                style="Card.TRadiobutton",
+                style="Seg.TRadiobutton",
                 cursor="hand2",
-            ).pack(side=tk.LEFT, padx=(0, 12))
+                command=self._on_scope_changed,
+            ).pack(side=tk.LEFT)
+        ttk.Label(head, textvariable=self.counts_var, style="CardMuted.TLabel").pack(side=tk.RIGHT)
 
-        comment_row = ttk.Frame(cfg_frame, style="Card.TFrame")
-        comment_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(comment_row, text="Komentar:", width=12, style="Card.TLabel").pack(side=tk.LEFT)
-        ttk.Entry(comment_row, textvariable=self.comment_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        adv_row = ttk.Frame(cfg_frame, style="Card.TFrame")
-        adv_row.pack(fill=tk.X)
-        ttk.Label(adv_row, text="Opsi:", width=12, style="Card.TLabel").pack(side=tk.LEFT)
-        ttk.Checkbutton(
-            adv_row,
-            text="Kunci permanen (chkPermanent=1)",
-            variable=self.permanent_var,
+        bulk = ttk.Frame(parent, style="Card.TFrame")
+        bulk.pack(fill=tk.X, pady=(px(8), px(6)))
+        self.select_all_check = ttk.Checkbutton(
+            bulk,
+            text=" Pilih semua",
+            variable=self.select_all_var,
+            command=self._toggle_select_all,
             style="Card.TCheckbutton",
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Label(adv_row, text="Jeda (detik):", style="Card.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        )
+        self.select_all_check.pack(side=tk.LEFT, padx=(px(8), px(14)))
+        self.bulk_picker = ScorePicker(bulk, variable=self.rating_var, scale=self.scale, background=THEME_SURFACE)
+        self.bulk_picker.pack(side=tk.LEFT, padx=(0, px(10)))
+        self.apply_btn = ttk.Button(
+            bulk, text="Terapkan ke yang dicentang", cursor="hand2", command=self._apply_bulk_answer
+        )
+        self.apply_btn.pack(side=tk.RIGHT, padx=(px(8), 0))
+        ttk.Label(bulk, text="Komentar:", style="Card.TLabel").pack(side=tk.LEFT, padx=(0, px(6)))
+        self.bulk_comment_entry = ttk.Entry(bulk, textvariable=self.comment_var, width=8, font=("Segoe UI", 9))
+        self.bulk_comment_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        options = ttk.Frame(parent, style="Card.TFrame")
+        options.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(8), 0))
+        for text, variable in (
+            (" Kunci permanen", self.permanent_var),
+            (" Dosen baru langsung diisi", self.fill_new_var),
+            (" Log debug", self.debug_var),
+        ):
+            ttk.Checkbutton(options, text=text, variable=variable, style="Card.TCheckbutton", cursor="hand2").pack(
+                side=tk.LEFT, padx=(0, px(16))
+            )
+        ttk.Label(options, text="Jeda (detik):", style="Card.TLabel").pack(side=tk.LEFT, padx=(0, px(4)))
         ttk.Spinbox(
-            adv_row,
-            from_=0.0,
-            to=5.0,
-            increment=0.1,
-            width=6,
-            textvariable=self.delay_var,
-        ).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(
-            adv_row,
-            text="Log debug",
-            variable=self.debug_var,
-            style="Card.TCheckbutton",
-            cursor="hand2",
+            options, from_=0.0, to=5.0, increment=0.1, width=5, textvariable=self.delay_var, font=("Segoe UI", 9)
         ).pack(side=tk.LEFT)
 
-        action_bar = ttk.Frame(parent)
-        action_bar.pack(fill=tk.X, pady=(0, 8))
+        self.list_hint_label = ttk.Label(parent, textvariable=self.list_hint_var, style="CardMuted.TLabel")
+        self.list_hint_label.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(6), 0))
+        self.list_hint_label.bind("<Configure>", lambda e: self.list_hint_label.configure(wraplength=e.width))
 
-        self.dry_run_btn = ttk.Button(
-            action_bar,
-            text="1. Cek Sesi & Daftar IPD (Dry-Run)",
-            cursor="hand2",
-            command=lambda: self._start_run(dry_run=True),
+        self.scroll = ScrollArea(parent)
+        self.item_header = ItemHeader(parent, scale=self.scale, scrollbar_width=self.scroll.bar_width)
+        self.scroll.pack(fill=tk.BOTH, expand=True)
+        self.empty_label = tk.Label(
+            self.scroll.body,
+            text=EMPTY_LIST_TEXT,
+            background=THEME_SURFACE,
+            foreground=THEME_MUTED,
+            font=("Segoe UI", 10),
+            justify=tk.LEFT,
+            pady=px(18),
         )
-        self.dry_run_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.empty_label.pack(anchor=tk.CENTER)
 
-        self.submit_btn = ttk.Button(
-            action_bar,
-            text="2. Mulai Submit IPD",
-            style="Primary.TButton",
-            cursor="hand2",
-            command=lambda: self._start_run(dry_run=False),
-        )
-        self.submit_btn.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.stop_btn = ttk.Button(
-            action_bar,
-            text="Hentikan",
-            style="Danger.TButton",
-            cursor="hand2",
-            command=self._request_stop,
-            state=tk.DISABLED,
-        )
-        self.stop_btn.pack(side=tk.LEFT)
-
-        ttk.Button(action_bar, text="Salin Log", cursor="hand2", command=self._copy_log).pack(side=tk.RIGHT)
-        ttk.Button(action_bar, text="Bersihkan Log", cursor="hand2", command=self._clear_log).pack(
-            side=tk.RIGHT, padx=(0, 6)
-        )
-
+    def _build_error_banner(self, parent: ttk.Frame) -> None:
+        px = self._px
         self.error_banner_frame = tk.Frame(
             parent,
             background="#2c121b",
-            highlightbackground="#f87171",
-            highlightthickness=1,
-            padx=10,
-            pady=6,
+            highlightbackground=THEME_RED,
+            highlightthickness=px(1),
+            padx=px(10),
+            pady=px(6),
         )
+        ttk.Button(self.error_banner_frame, text="Tutup", cursor="hand2", command=self._hide_error_banner).pack(
+            side=tk.RIGHT, padx=(px(6), 0)
+        )
+        ttk.Button(
+            self.error_banner_frame, text="Detail & Solusi", cursor="hand2", command=self._open_error_detail_dialog
+        ).pack(side=tk.RIGHT, padx=(px(6), 0))
         self.error_banner_label = tk.Label(
             self.error_banner_frame,
             textvariable=self.error_banner_var,
@@ -658,92 +750,58 @@ class IPDAutoSubmitApp:
             font=("Segoe UI", 9, "bold"),
             anchor=tk.W,
             justify=tk.LEFT,
-            wraplength=520,
         )
         self.error_banner_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Button(
-            self.error_banner_frame,
-            text="Detail & Solusi",
-            cursor="hand2",
-            command=self._open_error_detail_dialog,
-        ).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(
-            self.error_banner_frame,
-            text="Tutup",
-            cursor="hand2",
-            command=self._hide_error_banner,
-        ).pack(side=tk.RIGHT, padx=(6, 0))
+        self.error_banner_label.bind(
+            "<Configure>", lambda e: self.error_banner_label.configure(wraplength=e.width - px(8))
+        )
 
-        log_frame = ttk.LabelFrame(
-            parent,
-            text=" 3. Log aktivitas & progress ",
-            style="Section.TLabelframe",
-            padding=(10, 8),
+    def _build_log_tab(self, parent: ttk.Frame) -> None:
+        px = self._px
+        card, inner = self._card(parent)
+        card.pack(fill=tk.BOTH, expand=True)
+        head = ttk.Frame(inner, style="Card.TFrame")
+        head.pack(fill=tk.X, pady=(0, px(6)))
+        ttk.Label(head, text="Log aktivitas", style="CardTitle.TLabel").pack(side=tk.LEFT)
+        ttk.Button(head, text="Bersihkan Log", cursor="hand2", command=self._clear_log).pack(side=tk.RIGHT)
+        ttk.Button(head, text="Salin Log", cursor="hand2", command=self._copy_log).pack(
+            side=tk.RIGHT, padx=(0, px(6))
         )
-        log_frame.pack(fill=tk.BOTH, expand=True)
-
-        status_row = ttk.Frame(log_frame, style="Card.TFrame")
-        status_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(status_row, textvariable=self.status_var, style="Card.TLabel").pack(
-            side=tk.LEFT, fill=tk.X, expand=True
+        self.log_text = self._dark_text(
+            inner, font=("Consolas", 9), background="#070c17", foreground="#cbd5e1", padx=px(8), pady=px(6)
         )
-        self.progress = ttk.Progressbar(
-            status_row,
-            mode="indeterminate",
-            length=190,
-            style="Cyber.Horizontal.TProgressbar",
-        )
-        self.progress.pack(side=tk.RIGHT)
-
-        self.log_text = scrolledtext.ScrolledText(
-            log_frame,
-            wrap=tk.WORD,
-            font=("Consolas", 9),
-            state=tk.DISABLED,
-            height=13,
-            background="#070c17",
-            foreground="#cbd5e1",
-            insertbackground=THEME_CYAN,
-            relief="flat",
-            borderwidth=0,
-        )
-        self.log_text.pack(fill=tk.BOTH, expand=True)
-        self.log_text.tag_configure("success", foreground="#4ade80")
-        self.log_text.tag_configure("info", foreground="#38bdf8")
-        self.log_text.tag_configure("warn", foreground="#fbbf24")
-        self.log_text.tag_configure("error", foreground="#f87171")
+        self.log_text.tag_configure("success", foreground=THEME_GREEN)
+        self.log_text.tag_configure("info", foreground=THEME_CYAN)
+        self.log_text.tag_configure("warn", foreground=THEME_AMBER)
+        self.log_text.tag_configure("error", foreground=THEME_RED)
 
     def _build_guide_tab(self, parent: ttk.Frame) -> None:
-        top = ttk.Frame(parent)
-        top.pack(fill=tk.X, pady=(0, 8))
+        px = self._px
+        card, inner = self._card(parent)
+        card.pack(fill=tk.BOTH, expand=True)
+        top = ttk.Frame(inner, style="Card.TFrame")
+        top.pack(fill=tk.X, pady=(0, px(8)))
         ttk.Button(
             top,
             text="Buka SIAKAD ITS (home.php)",
             style="Primary.TButton",
             cursor="hand2",
             command=lambda: self._safe_open_url(SIAKAD_HOME_URL),
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).pack(side=tk.LEFT, padx=(0, px(8)))
         ttk.Button(
-            top,
-            text="Kembali ke Pengisian IPD",
-            cursor="hand2",
-            command=lambda: self.notebook.select(self.main_tab),
+            top, text="Kembali ke Pengisian IPD", cursor="hand2", command=lambda: self.notebook.select(self.main_tab)
         ).pack(side=tk.LEFT)
 
-        guide_box = scrolledtext.ScrolledText(
-            parent,
-            wrap=tk.WORD,
-            font=("Segoe UI", 10),
-            background=THEME_SURFACE,
-            foreground=THEME_FG,
-            padx=12,
-            pady=10,
-            relief="flat",
-            borderwidth=0,
+        guide_box = self._dark_text(
+            inner, font=("Segoe UI", 10), background=THEME_SURFACE, foreground=THEME_FG, padx=px(4), pady=px(4)
         )
-        guide_box.insert(tk.END, GUIDE_TEXT.strip())
+        guide_box.tag_configure("heading", foreground=THEME_CYAN, font=("Segoe UI", 10, "bold"))
+        guide_box.configure(state=tk.NORMAL)
+        for block in GUIDE_TEXT.strip().split("\n\n"):
+            title, _sep, body = block.partition("\n")
+            guide_box.insert(tk.END, title + "\n", "heading")
+            guide_box.insert(tk.END, body + "\n\n" if body else "\n")
         guide_box.configure(state=tk.DISABLED)
-        guide_box.pack(fill=tk.BOTH, expand=True)
 
     def _safe_open_url(self, url: str) -> None:
         try:
@@ -763,28 +821,37 @@ class IPDAutoSubmitApp:
         self.anim_enabled_var.set(new_state)
         self.banner.set_enabled(new_state)
         self.top_accent.set_enabled(new_state)
-        self.bottom_accent.set_enabled(new_state)
         self.anim_btn.configure(text="Animasi: ON" if new_state else "Animasi: OFF")
 
     def _on_window_unmap(self, event: tk.Event[tk.Misc]) -> None:
         if event.widget is self.root:
             self.banner.set_paused(True)
             self.top_accent.set_paused(True)
-            self.bottom_accent.set_paused(True)
 
     def _on_window_map(self, event: tk.Event[tk.Misc]) -> None:
         if event.widget is self.root:
             self.banner.set_paused(False)
             self.top_accent.set_paused(False)
-            self.bottom_accent.set_paused(False)
 
     def _on_animation_error(self, exc: Exception) -> None:
         self.anim_enabled_var.set(False)
         self.anim_btn.configure(text="Animasi: OFF")
         self._append_log("warn", f"[!] Animasi latar dinonaktifkan otomatis karena error grafis: {exc}")
 
-    def _focus_guide_tab(self) -> None:
-        self.notebook.select(self.guide_tab)
+    def _on_close(self) -> None:
+        if self._running and not messagebox.askyesno(
+            "Proses masih berjalan",
+            "Aplikasi masih menghubungi SIAKAD ITS. IPD yang sedang dikirim bisa jadi sudah tersimpan.\n\n"
+            "Tetap tutup aplikasi?",
+            default=messagebox.NO,
+        ):
+            return
+        self.root.destroy()
+
+    def _on_destroy(self, event: tk.Event[tk.Misc]) -> None:
+        if event.widget is self.root:
+            self.cancel_event.set()
+            self.root.after_cancel(self._poll_id)
 
     def _toggle_cookie_mask(self) -> None:
         self.cookie_entry.configure(show="*" if self.mask_cookie_var.get() else "")
@@ -822,7 +889,7 @@ class IPDAutoSubmitApp:
                 code="ERR_CONFIG_FILE",
                 title="Gagal Membaca settings.py / .env",
                 message="File konfigurasi lokal tidak dapat dibaca (periksa sintaks file).",
-                suggestion="Perbaiki sintaks settings.py/.env atau tempel cookie langsung melalui tombol Tempel Clipboard.",
+                suggestion="Perbaiki sintaks settings.py/.env atau tempel cookie langsung melalui tombol Tempel.",
                 technical_detail=sanitize_error_text(str(exc)),
             )
             self._show_error_banner(report)
@@ -858,58 +925,55 @@ class IPDAutoSubmitApp:
     def _show_error_banner(self, report: UiErrorReport) -> None:
         self.last_error = report
         self.error_banner_var.set(f"[{report.code}] {report.title}: {report.message}")
-        if not self.error_banner_frame.winfo_ismapped():
-            self.error_banner_frame.pack(fill=tk.X, pady=(0, 8), before=self.log_text.master)
+        if not self.error_banner_frame.winfo_manager():
+            self.error_banner_frame.pack(fill=tk.X, pady=(0, self._px(8)), before=self.list_card)
 
     def _hide_error_banner(self) -> None:
-        if self.error_banner_frame.winfo_ismapped():
-            self.error_banner_frame.pack_forget()
+        self.error_banner_frame.pack_forget()
+
+    def _open_dialog(self, title: str, width: int, height: int) -> tuple[tk.Toplevel, ttk.Frame]:
+        """Create a modal dialog centred over the main window."""
+        px = self._px
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        width = min(px(width), self.root.winfo_screenwidth() - 40)
+        height = min(px(height), self.root.winfo_screenheight() - 90)
+        x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2)
+        y = max(0, self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.configure(background=THEME_BG)
+        win.transient(self.root)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        frame = ttk.Frame(win, padding=(px(14), px(12)))
+        frame.pack(fill=tk.BOTH, expand=True)
+        return win, frame
 
     def _open_error_detail_dialog(self) -> None:
         if self.last_error is None:
             return
         report = self.last_error
-        win = tk.Toplevel(self.root)
-        win.title(f"Detail Error - {report.code}")
-        win.geometry("620x360")
-        win.configure(background=THEME_BG)
-        win.transient(self.root)
-        win.bind("<Escape>", lambda _e: win.destroy())
-
-        frame = ttk.Frame(win, padding=(14, 12))
-        frame.pack(fill=tk.BOTH, expand=True)
+        px = self._px
+        win, frame = self._open_dialog(f"Detail Error - {report.code}", 620, 360)
 
         ttk.Label(
-            frame,
-            text=f"[{report.code}] {report.title}",
-            font=("Segoe UI", 11, "bold"),
-            foreground=THEME_RED,
-        ).pack(anchor=tk.W, pady=(0, 8))
-
-        box = scrolledtext.ScrolledText(
-            frame,
-            wrap=tk.WORD,
-            font=("Consolas", 9),
-            background="#070c17",
-            foreground="#e2e8f0",
-            height=13,
-            relief="flat",
-        )
-        box.insert(tk.END, report.format_for_copy())
-        box.configure(state=tk.DISABLED)
-        box.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+            frame, text=f"[{report.code}] {report.title}", font=("Segoe UI", 11, "bold"), foreground=THEME_RED
+        ).pack(anchor=tk.W, pady=(0, px(8)))
 
         btn_row = ttk.Frame(frame)
-        btn_row.pack(fill=tk.X)
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(10), 0))
+        box = self._dark_text(
+            frame, font=("Consolas", 9), background="#070c17", foreground=THEME_FG, height=5, padx=px(8), pady=px(6)
+        )
+        box.configure(state=tk.NORMAL)
+        box.insert(tk.END, report.format_for_copy())
+        box.configure(state=tk.DISABLED)
 
         def copy_report() -> None:
             self.root.clipboard_clear()
             self.root.clipboard_append(report.format_for_copy())
             self.status_var.set("Detail error (tanpa cookie) disalin ke clipboard.")
 
-        ttk.Button(btn_row, text="Salin Laporan Error (Aman)", cursor="hand2", command=copy_report).pack(
-            side=tk.LEFT
-        )
+        ttk.Button(btn_row, text="Salin Laporan Error (Aman)", cursor="hand2", command=copy_report).pack(side=tk.LEFT)
         close_btn = ttk.Button(btn_row, text="Tutup (Esc)", cursor="hand2", command=win.destroy)
         close_btn.pack(side=tk.RIGHT)
         close_btn.focus_set()
@@ -933,17 +997,143 @@ class IPDAutoSubmitApp:
         self.root.clipboard_append(sanitize_error_text(content))
         self.status_var.set("Log aktivitas disalin ke clipboard.")
 
-    def _set_running_state(self, running: bool) -> None:
-        state_btn = tk.DISABLED if running else tk.NORMAL
-        self.dry_run_btn.configure(state=state_btn)
-        self.submit_btn.configure(state=state_btn)
-        self.stop_btn.configure(state=tk.NORMAL if running else tk.DISABLED)
-        if running:
-            self.progress.start(12)
+    def _in_scope(self, row: ItemRow) -> bool:
+        return self.scope_var.get() in ("all", row.kind)
+
+    def _sorted_rows(self) -> list[ItemRow]:
+        """Rows in SIAKAD course order, each course followed by its lecturers."""
+        return sorted(self.rows.values(), key=lambda r: (self._course_order[r.course.code], r.kind != "mk"))
+
+    def _rows_to_send(self) -> list[ItemRow]:
+        return [row for row in self._sorted_rows() if self._in_scope(row) and row.choice().send]
+
+    def _add_row(self, event: ItemEvent) -> ItemRow:
+        self._course_order.setdefault(event.course.code, len(self._course_order))
+        default = ItemChoice(rating=self.rating_var.get(), comment=self.comment_var.get())
+        row = ItemRow(
+            self.scroll.body,
+            event,
+            choice=self._kept_choices.get(event.key, default),
+            scale=self.scale,
+            on_change=self._refresh_list_state,
+            on_focus=self.scroll.see,
+        )
+        row.set_locked(self._running)
+        self.rows[event.key] = row
+        self._schedule_reflow()
+        return row
+
+    def _clear_rows(self) -> None:
+        """Drop the list but remember unsent answers so a re-check does not lose them."""
+        for key, row in self.rows.items():
+            if row.is_pending:
+                self._kept_choices[key] = row.choice()
+            else:
+                self._kept_choices.pop(key, None)
+            row.destroy()
+        self.rows.clear()
+        self._course_order.clear()
+
+    def _schedule_reflow(self) -> None:
+        if not self._reflow_pending:
+            self._reflow_pending = True
+            self.root.after_idle(self._reflow_rows)
+
+    def _reflow_rows(self) -> None:
+        self._reflow_pending = False
+        self.empty_label.pack_forget()
+        for row in self.rows.values():
+            row.pack_forget()
+        visible = [row for row in self._sorted_rows() if self._in_scope(row)]
+        for row in visible:
+            row.pack(fill=tk.X, pady=(0, self._px(2)))
+        if visible:
+            self.item_header.pack(fill=tk.X, pady=(0, self._px(4)), before=self.scroll)
         else:
-            self.progress.stop()
+            self.item_header.pack_forget()
+            if self._scanning:
+                text = "Membaca daftar dari SIAKAD ITS..."
+            elif self.rows:
+                text = "Tidak ada IPD di pilihan ini."
+            else:
+                text = EMPTY_LIST_TEXT
+            self.empty_label.configure(text=text)
+            self.empty_label.pack(anchor=tk.CENTER)
+        self._refresh_list_state()
+
+    def _refresh_list_state(self) -> None:
+        """Sync counters, hints, and button states with the rows on screen."""
+        rows = list(self.rows.values())
+        visible_editable = [row for row in rows if self._in_scope(row) and row.is_pending]
+        count = len(self._rows_to_send())
+
+        self.select_all_var.set(bool(visible_editable) and all(r.send_var.get() for r in visible_editable))
+        self.select_all_check.state(["disabled" if self._running or not visible_editable else "!disabled"])
+        self.apply_btn.state(["disabled" if self._running or not count else "!disabled"])
+        self.submit_btn.configure(text=f"2. Kirim {count} IPD" if count else "2. Kirim IPD")
+        self.submit_btn.state(["disabled" if self._running or not count else "!disabled"])
+
+        if rows:
+            courses = sum(row.kind == "mk" for row in rows)
+            pending = sum(row.is_pending for row in rows)
+            self.counts_var.set(f"{courses} mata kuliah | {len(rows) - courses} dosen | {pending} belum diisi")
+        else:
+            self.counts_var.set("")
+
+        with_lecturers = {row.course.code for row in rows if row.kind == "dosen"}
+        no_lecturers = [row for row in rows if row.kind == "mk" and row.course.code not in with_lecturers]
+        if any(row.is_pending for row in no_lecturers):
+            hint = "Dosen dari mata kuliah yang belum diisi biasanya baru muncul setelah IPD mata kuliahnya terkirim."
+        elif not self._running and any(row.status == ITEM_SENT for row in no_lecturers):
+            hint = "Klik Cek ulang untuk memuat dosen dari mata kuliah yang baru terkirim."
+        else:
+            hint = ""
+        self.list_hint_var.set(hint)
+
+    def _on_scope_changed(self) -> None:
+        self._reflow_rows()
+        self.scroll.scroll_to_top()
+
+    def _toggle_select_all(self) -> None:
+        wanted = self.select_all_var.get()
+        for row in self.rows.values():
+            if self._in_scope(row) and row.is_editable:
+                row.send_var.set(wanted)
+        self._refresh_list_state()
+
+    def _apply_bulk_answer(self) -> None:
+        rows = self._rows_to_send()
+        for row in rows:
+            row.rating_var.set(self.rating_var.get())
+            row.comment_var.set(self.comment_var.get())
+        self.status_var.set(
+            f"Nilai {self.rating_var.get()} dan komentar diterapkan ke {len(rows)} IPD yang dicentang."
+        )
+
+    def _set_running_state(self, running: bool) -> None:
+        self._running = running
+        state = "disabled" if running else "!disabled"
+        for button in (self.scan_btn, self.rescan_btn, self.change_cookie_btn):
+            button.state([state])
+        for row in self.rows.values():
+            row.set_locked(running)
+        if running:
+            self.stop_btn.state(["!disabled"])
+            self.stop_btn.pack(side=tk.RIGHT, padx=(0, self._px(8)))
+            self.progress.configure(value=0, maximum=1)
+        else:
+            self._scanning = False
+            self.stop_btn.pack_forget()
+            for row in self.rows.values():
+                if row.status == ITEM_SENDING:
+                    row.set_status(
+                        ITEM_FAILED, "Terputus saat mengirim. Klik Cek ulang untuk melihat status di SIAKAD."
+                    )
+        self._refresh_list_state()
 
     def _build_config(self, *, dry_run: bool) -> AppConfig:
+        if not self.cookie_var.get().strip():
+            raise ValueError("Cookie masih kosong. Salin dari browser, lalu klik Tempel.")
         raw_delay = self.delay_var.get().strip().replace(",", ".")
         try:
             delay = float(raw_delay)
@@ -957,19 +1147,16 @@ class IPDAutoSubmitApp:
             permanent=bool(self.permanent_var.get()),
             delay=delay,
             dry_run=dry_run,
-            only=self.scope_var.get(),
+            only="all" if dry_run else self.scope_var.get(),
             ca_cert_path=self.ca_cert_path,
             debug=bool(self.debug_var.get()),
         )
         cfg.validate()
         return cfg
 
-    def _start_run(self, *, dry_run: bool) -> None:
-        if self.worker_thread is not None and self.worker_thread.is_alive():
-            return
-
+    def _validated_config(self, *, dry_run: bool) -> AppConfig | None:
         try:
-            config = self._build_config(dry_run=dry_run)
+            return self._build_config(dry_run=dry_run)
         except ValueError as exc:
             report = UiErrorReport(
                 code="ERR_CONFIG",
@@ -979,51 +1166,150 @@ class IPDAutoSubmitApp:
             )
             self._show_error_banner(report)
             self._append_log("error", f"[-] [{report.code}] {report.message}")
+            return None
+
+    def _start_scan(self) -> None:
+        """Read the session and every questionnaire status without submitting anything."""
+        if self._running:
             return
+        config = self._validated_config(dry_run=True)
+        if config is None:
+            self._expand_cookie_form()
+            return
+        self._clear_rows()
+        self._scanned_cookie = config.cookie
+        self._scanning = True
+        self._reflow_rows()
+        self._launch_worker(config, None, "Mengecek sesi dan daftar IPD...")
 
-        if not dry_run:
-            scope_label = dict(SCOPE_OPTIONS).get(config.only, config.only)
-            perm_text = "Ya (permanen, tidak dapat diubah setelah disimpan)" if config.permanent else "Tidak (mode draft)"
-            confirm_msg = (
-                "Anda akan mengirim kuesioner IPD ke SIAKAD ITS dengan pengaturan:\n\n"
-                f"- Skor penilaian : {config.rating}\n"
-                f"- Cakupan        : {scope_label}\n"
-                f"- Komentar       : {config.comment or '(kosong)'}\n"
-                f"- Kunci permanen : {perm_text}\n\n"
-                "Lanjutkan pengiriman?"
+    def _start_submit(self) -> None:
+        """Submit the checked items after the user confirms the exact answers."""
+        if self._running or not self._rows_to_send():
+            return
+        config = self._validated_config(dry_run=False)
+        if config is None:
+            return
+        if config.cookie != self._scanned_cookie:
+            self._show_error_banner(
+                UiErrorReport(
+                    code="ERR_COOKIE_CHANGED",
+                    title="Cookie Berubah",
+                    message="Daftar ini dibaca dengan cookie lain. Klik Cek Sesi & Daftar IPD dulu.",
+                    suggestion="Nilai dan komentar yang belum dikirim tetap tersimpan setelah daftar dibaca ulang.",
+                )
             )
-            if not messagebox.askyesno("Konfirmasi Submit IPD", confirm_msg):
-                return
+            return
+        rows = self._rows_to_send()
+        if not self._confirm_submit(rows, config):
+            return
+        sending = {row.key for row in rows}
+        choices = {key: dataclasses.replace(row.choice(), send=key in sending) for key, row in self.rows.items()}
+        self._launch_worker(config, choices, f"Mengirim {len(rows)} IPD ke SIAKAD ITS...")
 
+    def _confirm_submit(self, rows: list[ItemRow], config: AppConfig) -> bool:
+        """Show every answer that is about to be sent and return True only on an explicit click."""
+        px = self._px
+        win, frame = self._open_dialog("Konfirmasi Kirim IPD", 640, 460)
+        confirmed = False
+
+        def confirm() -> None:
+            nonlocal confirmed
+            confirmed = True
+            win.destroy()
+
+        ttk.Label(frame, text=f"Kirim {len(rows)} IPD ini ke SIAKAD ITS?", font=("Segoe UI", 12, "bold")).pack(
+            anchor=tk.W, pady=(0, px(8))
+        )
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(10), 0))
+        ttk.Button(
+            buttons, text=f"Kirim {len(rows)} IPD", style="Primary.TButton", cursor="hand2", command=confirm
+        ).pack(side=tk.RIGHT)
+        cancel_btn = ttk.Button(buttons, text="Batal (Esc)", cursor="hand2", command=win.destroy)
+        cancel_btn.pack(side=tk.RIGHT, padx=(0, px(8)))
+
+        notes = [
+            "Kunci permanen aktif: jawaban tidak bisa diubah lagi setelah terkirim."
+            if config.permanent
+            else "Mode draft: jawaban dikirim tanpa kunci permanen."
+        ]
+        if self.fill_new_var.get() and config.only == "all":
+            notes.append(f"Dosen yang baru muncul langsung diisi nilai {config.rating} tanpa Anda tinjau dulu.")
+        note_label = ttk.Label(frame, text="\n".join(notes), style="Warn.TLabel", justify=tk.LEFT)
+        note_label.pack(side=tk.BOTTOM, fill=tk.X, pady=(px(10), 0))
+        note_label.bind("<Configure>", lambda e: note_label.configure(wraplength=e.width))
+
+        box = self._dark_text(
+            frame,
+            font=("Segoe UI", 9),
+            background=THEME_SURFACE,
+            foreground=THEME_FG,
+            height=5,
+            padx=px(10),
+            pady=px(8),
+        )
+        for value, color in RATING_COLORS.items():
+            box.tag_configure(f"score{value}", foreground=color, font=("Consolas", 9, "bold"))
+        box.tag_configure("name", lmargin2=px(28))
+        box.tag_configure("muted", foreground=THEME_MUTED, lmargin1=px(28), lmargin2=px(28))
+        box.configure(state=tk.NORMAL)
+        for row in rows:
+            choice = row.choice()
+            detail = "Mata kuliah" if row.kind == "mk" else f"Dosen | {row.course.name}"
+            box.insert(tk.END, f"[{choice.rating}] ", f"score{choice.rating}")
+            box.insert(tk.END, f"{row.name}\n", "name")
+            box.insert(tk.END, f"{detail}\n", "muted")
+            if choice.comment:
+                box.insert(tk.END, f"Komentar: {choice.comment}\n", "muted")
+        box.configure(state=tk.DISABLED)
+
+        cancel_btn.focus_set()
+        win.wait_visibility()
+        win.grab_set()
+        self.root.wait_window(win)
+        return confirmed
+
+    def _launch_worker(self, config: AppConfig, choices: dict[str, ItemChoice] | None, status: str) -> None:
         self._hide_error_banner()
         self.cancel_event.clear()
         self._set_running_state(True)
-        mode_text = "Dry-Run (cek status)" if dry_run else "Submit IPD"
-        self.status_var.set(f"Sedang menjalankan {mode_text}...")
-        self._append_log("info", f"Memulai {mode_text}...")
-
+        self.status_var.set(status)
+        self._append_log("info", f"[*] {status}")
         self.worker_thread = threading.Thread(
-            target=self._worker_run,
-            args=(config,),
-            daemon=True,
+            target=self._worker_run, args=(config, choices, bool(self.fill_new_var.get())), daemon=True
         )
         self.worker_thread.start()
 
     def _request_stop(self) -> None:
         if not self.cancel_event.is_set():
             self.cancel_event.set()
+            self.stop_btn.state(["disabled"])
             self.status_var.set("Menghentikan proses setelah request saat ini selesai...")
             self.log_queue.put(("warn", "[!] Permintaan hentikan diterima, menunggu request aktif selesai..."))
 
-    def _worker_run(self, config: AppConfig) -> None:
+    def _worker_run(self, config: AppConfig, choices: dict[str, ItemChoice] | None, fill_new: bool) -> None:
         logger = QueueLogger(self.log_queue)
         try:
-            runner = IPDRunner(config, logger=logger, cancel_event=self.cancel_event)
+            runner = IPDRunner(
+                config,
+                logger=logger,
+                cancel_event=self.cancel_event,
+                choices=choices,
+                fill_new=fill_new,
+                on_event=lambda event: self.log_queue.put(("__ITEM__", event)),
+                on_progress=lambda done, total: self.log_queue.put(("__PROGRESS__", (done, total))),
+            )
             summary = runner.run()
             self.log_queue.put(("__DONE__", (config, summary)))
         except RunCancelled as exc:
             logger.warn("%s", exc.message)
-            self.log_queue.put(("__CANCELLED__", "Proses dihentikan oleh pengguna."))
+            self.log_queue.put(
+                (
+                    "__CANCELLED__",
+                    "Proses dihentikan. IPD yang sudah terkirim tetap tersimpan. Klik Cek ulang untuk status terbaru.",
+                )
+            )
         except (WafBlockedError, SessionError, IPDError) as exc:
             report = exception_to_ui_report(exc)
             logger.error("[%s] %s: %s", report.code, report.title, report.message)
@@ -1041,46 +1327,79 @@ class IPDAutoSubmitApp:
     @staticmethod
     def _format_done_status(config: AppConfig, summary: RunSummary) -> str:
         if config.dry_run:
-            return (
-                f"Dry-Run selesai: {summary.courses_total} MK "
-                f"({summary.courses_already_filled} sudah terisi, {summary.courses_dry_run} belum terisi)."
+            pending = summary.courses_dry_run + summary.lecturers_dry_run
+            if not summary.courses_total:
+                return "Sesi valid, tetapi SIAKAD tidak menampilkan mata kuliah untuk diisi."
+            if not pending:
+                return "Semua IPD yang terbaca sudah terisi."
+            return f"{pending} IPD belum diisi. Atur nilai dan komentarnya, lalu klik Kirim."
+        sent = summary.courses_submitted + summary.lecturers_submitted
+        failed = summary.courses_failed + summary.lecturers_failed
+        text = f"{sent} IPD terkirim, {failed} gagal."
+        if summary.lecturers_new:
+            return f"{text} {summary.lecturers_new} dosen baru muncul: beri nilai, lalu klik Kirim lagi."
+        return f"{text} Klik Cek ulang untuk memastikan statusnya di SIAKAD."
+
+    def _handle_item_event(self, event: ItemEvent) -> None:
+        row = self.rows.get(event.key)
+        if row is None:
+            if not self._scanning and event.status == ITEM_FILLED:
+                return  # Already listed under its questionnaire link, or nothing the user can act on.
+            row = self._add_row(event)
+        else:
+            row.apply_event(event)
+        if not self._scanning:
+            if event.status == ITEM_OPEN:
+                row.set_status(ITEM_NEW)
+            elif event.status == ITEM_SENDING:
+                self.scroll.see(row)
+        self._refresh_list_state()
+
+    def _handle_done(self, config: AppConfig, summary: RunSummary) -> None:
+        self._set_running_state(False)
+        self.status_var.set(self._format_done_status(config, summary))
+        if config.dry_run:
+            term = SEMESTER_NAMES.get(summary.semester_term, summary.semester_term)
+            year = int(summary.tahun_ajaran)
+            self.session_var.set(f"Sesi aktif: {term} {year}/{year + 1}")
+            self._collapse_cookie_form()
+            self._schedule_reflow()
+        if summary.has_failures:
+            first = summary.failures[0]
+            all_lines = "\n".join(f"- [{f.code}] {f.scope} '{f.target}': {f.message}" for f in summary.failures)
+            self._show_error_banner(
+                UiErrorReport(
+                    code=first.code,
+                    title=f"Selesai dengan {len(summary.failures)} item gagal",
+                    message=first.message,
+                    suggestion=first.suggestion or "Jalankan ulang; item yang sudah terisi akan dilewati otomatis.",
+                    technical_detail=all_lines,
+                )
             )
-        return (
-            f"Selesai: MK disubmit={summary.courses_submitted}, "
-            f"Dosen disubmit={summary.lecturers_submitted}, "
-            f"Gagal={summary.courses_failed + summary.lecturers_failed}."
-        )
 
     def _poll_queue(self) -> None:
         try:
             while True:
                 level, payload = self.log_queue.get_nowait()
-                if level == "__DONE__":
-                    config, summary = payload
-                    self._set_running_state(False)
-                    self.status_var.set(self._format_done_status(config, summary))
-                    if summary.has_failures:
-                        first = summary.failures[0]
-                        all_lines = "\n".join(
-                            f"- [{f.code}] {f.scope} '{f.target}': {f.message}" for f in summary.failures
-                        )
-                        self._show_error_banner(
-                            UiErrorReport(
-                                code=first.code,
-                                title=f"Selesai dengan {len(summary.failures)} item gagal",
-                                message=first.message,
-                                suggestion=first.suggestion or "Jalankan ulang; item yang sudah terisi akan dilewati otomatis.",
-                                technical_detail=all_lines,
-                            )
-                        )
+                if level == "__ITEM__":
+                    self._handle_item_event(payload)
+                elif level == "__PROGRESS__":
+                    done, total = payload
+                    self.progress.configure(maximum=max(1, total), value=done)
+                elif level == "__DONE__":
+                    self._handle_done(*payload)
                 elif level == "__CANCELLED__":
                     self._set_running_state(False)
+                    self._schedule_reflow()
                     self.status_var.set(str(payload))
                 elif level == "__ERROR__":
-                    self._set_running_state(False)
                     report: UiErrorReport = payload
-                    self.status_var.set(f"[{report.code}] {report.title}")
+                    self._set_running_state(False)
+                    self._schedule_reflow()
+                    self.status_var.set(report.title)
                     self._show_error_banner(report)
+                    if report.code in ("ERR_SESSION", "ERR_WAF_BLOCKED"):
+                        self._expand_cookie_form()
                 else:
                     self._append_log(level, str(payload))
         except queue.Empty:
@@ -1091,7 +1410,7 @@ class IPDAutoSubmitApp:
             self._show_error_banner(exception_to_ui_report(exc))
         finally:
             try:
-                self.root.after(60, self._poll_queue)
+                self._poll_id = self.root.after(60, self._poll_queue)
             except tk.TclError:
                 pass
 
@@ -1100,11 +1419,7 @@ def launch_gui() -> int:
     """Start the Tkinter desktop application with global crash guards."""
     app_dir = get_runtime_app_dir()
 
-    def _global_excepthook(
-        exc_type: type[BaseException],
-        exc_value: BaseException,
-        exc_tb: Any,
-    ) -> None:
+    def _global_excepthook(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             return
         log_path = write_crash_log(app_dir, "Unhandled main exception", exc_value)

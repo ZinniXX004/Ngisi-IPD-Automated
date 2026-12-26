@@ -176,10 +176,12 @@ class PixelHackerBanner(_AnimatedCanvas):
         title: str,
         subtitle: str,
         height: int = 112,
+        scale: float = 1.0,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         super().__init__(master, height=height, min_width=480, background="#0a1024", on_error=on_error)
         self._title = title
+        self._scale = scale
         self._subtitle = subtitle
         self._tick = 0
         self._band_ids: list[int] = []
@@ -199,6 +201,7 @@ class PixelHackerBanner(_AnimatedCanvas):
         self._code_bar_ids.clear()
         self._cursor_id = None
 
+        scale = self._scale
         band_w = width / self.BAND_COUNT
         for i in range(self.BAND_COUNT):
             x0, x1 = int(i * band_w), int((i + 1) * band_w) + 1
@@ -214,6 +217,7 @@ class PixelHackerBanner(_AnimatedCanvas):
             (0.67, 32, 50), (0.76, 36, 42), (0.86, 42, 34), (0.93, 36, 46),
         )
         for idx, (x_ratio, bw, bh) in enumerate(buildings):
+            bw, bh = round(bw * scale), round(bh * scale)
             bx, by = int(width * x_ratio), height - bh
             self.create_rectangle(bx, by, bx + bw, height, fill="#090f1f", outline="#16223d")
             for wy in range(by + 6, height - 8, 9):
@@ -235,17 +239,17 @@ class PixelHackerBanner(_AnimatedCanvas):
             )
             self._rain_items.append((text_id, ry, speed))
 
-        px = 5
+        px = max(1, (height - round(12 * scale)) // len(HACKER_SPRITE))
         sprite_w = len(HACKER_SPRITE[0]) * px
         sprite_h = len(HACKER_SPRITE) * px
-        ox = max(width - sprite_w - 22, int(width * 0.72))
-        oy = max(10, (height - sprite_h) // 2 + 2)
+        ox = width - sprite_w - round(22 * scale)
+        oy = (height - sprite_h) // 2
 
         self.create_rectangle(
             ox - 8,
-            oy - 6,
+            oy - 4,
             ox + sprite_w + 8,
-            oy + sprite_h + 6,
+            oy + sprite_h + 4,
             fill="#091022",
             outline="#5a749f",
             width=2,
@@ -262,9 +266,9 @@ class PixelHackerBanner(_AnimatedCanvas):
                 elif ch == "c":
                     self._code_bar_ids.append(rect_id)
 
-        plaque_x0, plaque_y0 = 16, 16
-        plaque_x1 = min(max(430, int(width * 0.65)), ox - 20)
-        plaque_y1 = height - 16
+        plaque_x0, plaque_y0 = round(12 * scale), round(10 * scale)
+        plaque_x1 = min(max(round(430 * scale), int(width * 0.65)), ox - round(20 * scale))
+        plaque_y1 = height - plaque_y0
         self.create_rectangle(
             plaque_x0,
             plaque_y0,
@@ -283,16 +287,16 @@ class PixelHackerBanner(_AnimatedCanvas):
             self.create_rectangle(cx, cy, cx + 5, cy + 5, fill="#34d399", outline="")
 
         self.create_text(
-            plaque_x0 + 16,
-            plaque_y0 + 28,
+            plaque_x0 + round(16 * scale),
+            round(height * 0.38),
             text=self._title,
             fill="#f8fafc",
             font=("Segoe UI", 14, "bold"),
             anchor=tk.W,
         )
         self.create_text(
-            plaque_x0 + 16,
-            plaque_y0 + 56,
+            plaque_x0 + round(16 * scale),
+            round(height * 0.67),
             text=self._subtitle,
             fill="#cbd5e1",
             font=("Segoe UI", 9),
